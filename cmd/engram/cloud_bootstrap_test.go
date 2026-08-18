@@ -515,6 +515,11 @@ func TestCloudBootstrapAdminIssuesTokenExactlyOnce(t *testing.T) {
 			}
 		}
 	}
+	completionEvent := store.auditEvents[len(store.auditEvents)-1]
+	issuedToken, ok := completionEvent.Metadata["issued_token"].(bool)
+	if !ok || !issuedToken || completionEvent.ReasonCode != "bootstrap_completed" {
+		t.Fatalf("expected successful bootstrap completion audit with issued_token=true, got %+v", completionEvent)
+	}
 }
 
 // TestCloudBootstrapAdminRequiresTokenPepperForIssuance proves that

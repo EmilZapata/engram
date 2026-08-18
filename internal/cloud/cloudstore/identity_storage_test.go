@@ -271,6 +271,59 @@ func TestCreatePrincipalTokenWithAuditRollsBackTokenWhenAuditValidationFails(t *
 	}
 }
 
+func TestCreatePrincipalTokenWithBootstrapCompletionAuditPersistsTokenAndAudit(t *testing.T) {
+	ctx := context.Background()
+	cs := openIsolatedCloudStore(t)
+
+	admin, err := cs.CreateFirstAdminHumanUser(ctx, CreateHumanUserParams{Username: "bootstrap-admin", Role: PrincipalRoleAdmin})
+	if err != nil {
+		t.Fatalf("CreateFirstAdminHumanUser: %v", err)
+	}
+	const tokenPrefix = "egc_live_bootstrap"
+	created, err := cs.CreatePrincipalTokenWithAudit(ctx,
+		CreatePrincipalTokenParams{PrincipalID: admin.PrincipalID, TokenPrefix: tokenPrefix, TokenHash: "hmac-sha256:v1:bootstrap-commit", Name: "cli-bootstrap", CreatedByPrincipalID: admin.PrincipalID},
+		AuthAuditEvent{
+			ActorSource:       "bootstrap_cli",
+			TargetPrincipalID: admin.PrincipalID,
+			Action:            "bootstrap.cli",
+			Outcome:           "success",
+			ReasonCode:        "bootstrap_completed",
+			Metadata: map[string]any{
+				"created_admin": true,
+				"issued_token":  true,
+				"token_prefix":  tokenPrefix,
+				"username":      admin.Username,
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("CreatePrincipalTokenWithAudit: %v", err)
+	}
+
+	tokens, err := cs.ListPrincipalTokens(ctx, admin.PrincipalID)
+	if err != nil {
+		t.Fatalf("ListPrincipalTokens: %v", err)
+	}
+	if len(tokens) != 1 || tokens[0].ID != created.ID || tokens[0].TokenPrefix != tokenPrefix {
+		t.Fatalf("expected committed bootstrap token, got %+v", tokens)
+	}
+	events, err := cs.ListAuthAuditEvents(ctx, AuthAuditQuery{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListAuthAuditEvents: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("expected one committed bootstrap audit event, got %+v", events)
+	}
+	event := events[0]
+	if event.ActorSource != "bootstrap_cli" || event.TargetPrincipalID != admin.PrincipalID || event.Action != "bootstrap.cli" || event.Outcome != "success" || event.ReasonCode != "bootstrap_completed" {
+		t.Fatalf("unexpected bootstrap completion audit event: %+v", event)
+	}
+	issuedToken, ok := event.Metadata["issued_token"].(bool)
+	if !ok || !issuedToken || event.Metadata["token_prefix"] != tokenPrefix {
+		t.Fatalf("unexpected bootstrap completion metadata: %+v", event.Metadata)
+	}
+}
+
 // TestFindPrincipalTokenByHashResolvesActiveTokenAndRejectsUnknownOrRevoked
 // is the RED-first proof for the runtime managed-token wiring slice: before
 // FindPrincipalTokenByHash existed, this test failed to compile (undefined
@@ -527,14 +580,65 @@ func TestCloudstoreIdentityPureHelpers(t *testing.T) {
 			t.Fatalf("%s should be classified as sensitive audit metadata", key)
 		}
 	}
-	if err := rejectSensitiveAuthAuditMetadata(map[string]any{"nested": map[string]any{"raw_token": "secret"}}); !errors.Is(err, ErrSensitiveAuditMetadata) {
+	if err := rejectSensitiveAuthAuditMetadata(AuthAuditEvent{Metadata: map[string]any{"nested": map[string]any{"raw_token": "secret"}}}); !errors.Is(err, ErrSensitiveAuditMetadata) {
 		t.Fatalf("nested sensitive audit metadata must be rejected, got %v", err)
 	}
-	if err := rejectSensitiveAuthAuditMetadata(map[string]any{"nested": map[string]string{"raw_token": "secret"}}); !errors.Is(err, ErrSensitiveAuditMetadata) {
+	if err := rejectSensitiveAuthAuditMetadata(AuthAuditEvent{Metadata: map[string]any{"nested": map[string]string{"raw_token": "secret"}}}); !errors.Is(err, ErrSensitiveAuditMetadata) {
 		t.Fatalf("typed nested map sensitive audit metadata must be rejected, got %v", err)
 	}
-	if err := rejectSensitiveAuthAuditMetadata(map[string]any{"events": []map[string]any{{"raw_token": "secret"}}}); !errors.Is(err, ErrSensitiveAuditMetadata) {
+	if err := rejectSensitiveAuthAuditMetadata(AuthAuditEvent{Metadata: map[string]any{"events": []map[string]any{{"raw_token": "secret"}}}}); !errors.Is(err, ErrSensitiveAuditMetadata) {
 		t.Fatalf("typed nested slice sensitive audit metadata must be rejected, got %v", err)
+	}
+}
+
+func TestRejectSensitiveAuthAuditMetadataIssuedToken(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata map[string]any
+		mutate   func(*AuthAuditEvent)
+		wantErr  bool
+	}{
+		{name: "accepts true", metadata: map[string]any{"issued_token": true}},
+		{name: "accepts false", metadata: map[string]any{"issued_token": false}},
+		{name: "rejects token-like string", metadata: map[string]any{"issued_token": "egc_live_secret"}, wantErr: true},
+		{name: "rejects object", metadata: map[string]any{"issued_token": map[string]any{"value": true}}, wantErr: true},
+		{name: "rejects array", metadata: map[string]any{"issued_token": []any{true}}, wantErr: true},
+		{name: "rejects number", metadata: map[string]any{"issued_token": 1}, wantErr: true},
+		{name: "rejects null", metadata: map[string]any{"issued_token": nil}, wantErr: true},
+		{name: "rejects raw token", metadata: map[string]any{"raw_token": "egc_live_secret"}, wantErr: true},
+		{name: "rejects token hash", metadata: map[string]any{"token_hash": "hmac-sha256:v1:secret"}, wantErr: true},
+		{name: "rejects access token", metadata: map[string]any{"access_token": "secret"}, wantErr: true},
+		{name: "rejects authorization", metadata: map[string]any{"authorization_header": "Bearer secret"}, wantErr: true},
+		{name: "rejects lookalike suffix", metadata: map[string]any{"issued_token_value": true}, wantErr: true},
+		{name: "rejects lookalike case", metadata: map[string]any{"Issued_Token": true}, wantErr: true},
+		{name: "rejects lookalike whitespace", metadata: map[string]any{" issued_token ": true}, wantErr: true},
+		{name: "rejects nested boolean", metadata: map[string]any{"details": map[string]any{"issued_token": true}}, wantErr: true},
+		{name: "rejects other actor source", metadata: map[string]any{"issued_token": true}, mutate: func(event *AuthAuditEvent) { event.ActorSource = "managed" }, wantErr: true},
+		{name: "rejects other action", metadata: map[string]any{"issued_token": true}, mutate: func(event *AuthAuditEvent) { event.Action = "token.create" }, wantErr: true},
+		{name: "rejects other outcome", metadata: map[string]any{"issued_token": true}, mutate: func(event *AuthAuditEvent) { event.Outcome = "error" }, wantErr: true},
+		{name: "rejects other reason", metadata: map[string]any{"issued_token": true}, mutate: func(event *AuthAuditEvent) { event.ReasonCode = "other" }, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			event := bootstrapCompletionAuditEvent(tt.metadata)
+			if tt.mutate != nil {
+				tt.mutate(&event)
+			}
+			err := rejectSensitiveAuthAuditMetadata(event)
+			if gotErr := errors.Is(err, ErrSensitiveAuditMetadata); gotErr != tt.wantErr {
+				t.Fatalf("sensitive metadata error = %t, want %t; err=%v", gotErr, tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func bootstrapCompletionAuditEvent(metadata map[string]any) AuthAuditEvent {
+	return AuthAuditEvent{
+		ActorSource: "bootstrap_cli",
+		Action:      "bootstrap.cli",
+		Outcome:     "success",
+		ReasonCode:  "bootstrap_completed",
+		Metadata:    metadata,
 	}
 }
 

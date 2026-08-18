@@ -718,7 +718,7 @@ func insertAuthAuditEvent(ctx context.Context, exec authAuditEventExecutor, even
 	if outcome == "" {
 		return fmt.Errorf("cloudstore: outcome is required")
 	}
-	metadata, err := nullableJSON(event.Metadata)
+	metadata, err := nullableAuthAuditMetadata(event)
 	if err != nil {
 		return err
 	}
@@ -827,14 +827,14 @@ func nullableText(value string) any {
 	return value
 }
 
-func nullableJSON(metadata map[string]any) (any, error) {
-	if len(metadata) == 0 {
+func nullableAuthAuditMetadata(event AuthAuditEvent) (any, error) {
+	if len(event.Metadata) == 0 {
 		return nil, nil
 	}
-	if err := rejectSensitiveAuthAuditMetadata(metadata); err != nil {
+	if err := rejectSensitiveAuthAuditMetadata(event); err != nil {
 		return nil, err
 	}
-	encoded, err := json.Marshal(metadata)
+	encoded, err := json.Marshal(event.Metadata)
 	if err != nil {
 		return nil, fmt.Errorf("cloudstore: encode auth audit metadata: %w", err)
 	}
@@ -906,9 +906,9 @@ func guardLastActiveAdminTx(ctx context.Context, tx *sql.Tx, principalID string,
 	return nil
 }
 
-func rejectSensitiveAuthAuditMetadata(metadata map[string]any) error {
-	for key, value := range metadata {
-		if sensitiveAuthAuditKey(key) {
+func rejectSensitiveAuthAuditMetadata(event AuthAuditEvent) error {
+	for key, value := range event.Metadata {
+		if sensitiveAuthAuditKey(key) && !booleanIssuedTokenCompletionMetadata(event, key, value) {
 			return fmt.Errorf("%w: %s", ErrSensitiveAuditMetadata, key)
 		}
 		if err := rejectSensitiveAuthAuditValue(value); err != nil {
@@ -916,6 +916,16 @@ func rejectSensitiveAuthAuditMetadata(metadata map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// booleanIssuedTokenCompletionMetadata identifies the exact non-secret flag
+// written at the top level of a successful bootstrap completion audit.
+func booleanIssuedTokenCompletionMetadata(event AuthAuditEvent, key string, value any) bool {
+	if event.ActorSource != "bootstrap_cli" || event.Action != "bootstrap.cli" || event.Outcome != "success" || event.ReasonCode != "bootstrap_completed" || key != "issued_token" {
+		return false
+	}
+	_, ok := value.(bool)
+	return ok
 }
 
 func rejectSensitiveAuthAuditValue(value any) error {
