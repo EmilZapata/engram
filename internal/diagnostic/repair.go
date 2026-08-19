@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/Gentleman-Programming/engram/internal/store"
 )
 
 const (
@@ -32,23 +34,31 @@ type RepairSkip struct {
 }
 
 type RepairCounts struct {
-	SessionsPlanned     int64 `json:"sessions_planned"`
-	ObservationsPlanned int64 `json:"observations_planned"`
-	PromptsPlanned      int64 `json:"prompts_planned"`
-	SessionsApplied     int64 `json:"sessions_applied"`
-	ObservationsApplied int64 `json:"observations_applied"`
-	PromptsApplied      int64 `json:"prompts_applied"`
+	SessionsPlanned        int64 `json:"sessions_planned"`
+	ObservationsPlanned    int64 `json:"observations_planned"`
+	PromptsPlanned         int64 `json:"prompts_planned"`
+	SessionsApplied        int64 `json:"sessions_applied"`
+	ObservationsApplied    int64 `json:"observations_applied"`
+	PromptsApplied         int64 `json:"prompts_applied"`
+	NULSourceRowsPlanned   int   `json:"nul_source_rows_planned"`
+	NULMutationsPlanned    int   `json:"nul_mutations_planned"`
+	NULSessionsApplied     int   `json:"nul_sessions_applied"`
+	NULObservationsApplied int   `json:"nul_observations_applied"`
+	NULPromptsApplied      int   `json:"nul_prompts_applied"`
+	NULRelationsApplied    int   `json:"nul_relations_applied"`
+	NULMutationsApplied    int   `json:"nul_mutations_applied"`
 }
 
 type RepairPlan struct {
-	Project    string                    `json:"project"`
-	Check      string                    `json:"check"`
-	Mode       RepairMode                `json:"mode"`
-	Status     string                    `json:"status"`
-	Actions    []ProjectReclassifyAction `json:"actions"`
-	Skipped    []RepairSkip              `json:"skipped,omitempty"`
-	Counts     RepairCounts              `json:"counts"`
-	BackupPath string                    `json:"backup_path,omitempty"`
+	Project         string                     `json:"project"`
+	Check           string                     `json:"check"`
+	Mode            RepairMode                 `json:"mode"`
+	Status          string                     `json:"status"`
+	Actions         []ProjectReclassifyAction  `json:"actions"`
+	Skipped         []RepairSkip               `json:"skipped,omitempty"`
+	Counts          RepairCounts               `json:"counts"`
+	BackupPath      string                     `json:"backup_path,omitempty"`
+	NULReplacements []store.NULSyncDataFinding `json:"nul_replacements,omitempty"`
 }
 
 func BuildRepairPlan(ctx context.Context, scope Scope, report Report, check string, mode RepairMode) (RepairPlan, error) {
@@ -74,12 +84,20 @@ func BuildRepairPlan(ctx context.Context, scope Scope, report Report, check stri
 		if err := planManualSessionRepair(&plan, scope); err != nil {
 			return RepairPlan{}, err
 		}
+	case CheckSyncDataNUL:
+		nulReport, err := scope.Store.DiagnoseNULSyncData(project)
+		if err != nil {
+			return RepairPlan{}, err
+		}
+		plan.NULReplacements = nulReport.Findings
+		plan.Counts.NULSourceRowsPlanned = nulReport.SourceRows
+		plan.Counts.NULMutationsPlanned = nulReport.PendingMutations
 	default:
 		return RepairPlan{}, fmt.Errorf("unsupported repair check %q", check)
 	}
 
 	dedupeAndSortRepairPlan(&plan)
-	if len(plan.Actions) == 0 {
+	if len(plan.Actions) == 0 && len(plan.NULReplacements) == 0 {
 		plan.Status = "noop"
 	}
 	return plan, nil

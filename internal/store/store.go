@@ -6,6 +6,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Gentleman-Programming/engram/internal/syncdata"
 	"github.com/Gentleman-Programming/engram/internal/timeutil"
 	sqlite "modernc.org/sqlite"
 )
@@ -2009,6 +2011,9 @@ func (s *Store) migrateFTSTopicKey() error {
 func (s *Store) CreateSession(id, project, directory string) error {
 	// Normalize project name before storing
 	project, _ = NormalizeProject(project)
+	if err := syncdata.Validate([]string{id, project, directory}); err != nil {
+		return fmt.Errorf("validate session sync data: %w", err)
+	}
 
 	return s.withTx(func(tx *sql.Tx) error {
 		if err := s.createSessionTx(tx, id, project, directory); err != nil {
@@ -2028,6 +2033,9 @@ func (s *Store) CreateSession(id, project, directory string) error {
 }
 
 func (s *Store) EndSession(id string, summary string) error {
+	if err := syncdata.Validate([]string{id, summary}); err != nil {
+		return fmt.Errorf("validate session sync data: %w", err)
+	}
 	return s.withTx(func(tx *sql.Tx) error {
 		res, err := s.execHook(tx,
 			`UPDATE sessions SET ended_at = datetime('now'), summary = ? WHERE id = ?`,
@@ -2258,6 +2266,11 @@ func (s *Store) AddObservation(p AddObservationParams) (int64, error) {
 
 	if len(content) > s.cfg.MaxObservationLength {
 		content = content[:s.cfg.MaxObservationLength] + "... [truncated]"
+	}
+	p.Title = title
+	p.Content = content
+	if err := syncdata.Validate(p); err != nil {
+		return 0, fmt.Errorf("validate observation sync data: %w", err)
 	}
 	scope := normalizeScope(p.Scope)
 	normHash := hashNormalized(content)
@@ -2551,6 +2564,10 @@ func (s *Store) AddPrompt(p AddPromptParams) (int64, error) {
 	p.Project, _ = NormalizeProject(p.Project)
 
 	content := s.preparePromptContent(p.Content)
+	p.Content = content
+	if err := syncdata.Validate(p); err != nil {
+		return 0, fmt.Errorf("validate prompt sync data: %w", err)
+	}
 
 	var promptID int64
 	err := s.withTx(func(tx *sql.Tx) error {
@@ -2590,6 +2607,10 @@ func (s *Store) AddPrompt(p AddPromptParams) (int64, error) {
 func (s *Store) AddPromptIfMissing(p AddPromptParams) (int64, bool, error) {
 	p.Project, _ = NormalizeProject(p.Project)
 	content := s.preparePromptContent(p.Content)
+	p.Content = content
+	if err := syncdata.Validate(p); err != nil {
+		return 0, false, fmt.Errorf("validate prompt sync data: %w", err)
+	}
 
 	var promptID int64
 	inserted := false
@@ -2820,6 +2841,9 @@ func (s *Store) DeletePrompt(id int64) error {
 		payload.Deleted = true
 		payload.HardDelete = true
 		payload.DeletedAt = &now
+		if err := validatePromptTombstonePayload(payload); err != nil {
+			return fmt.Errorf("delete prompt: validate tombstone sync data: %w", err)
+		}
 
 		res, err := s.execHook(tx, `DELETE FROM user_prompts WHERE id = ?`, id)
 		if err != nil {
@@ -2896,6 +2920,19 @@ func (s *Store) UpdateObservation(id int64, p UpdateObservationParams) (*Observa
 		}
 		if p.TopicKey != nil {
 			topicKey = normalizeTopicKey(*p.TopicKey)
+		}
+		if err := syncdata.Validate(syncObservationPayload{
+			SyncID:    obs.SyncID,
+			SessionID: obs.SessionID,
+			Type:      typ,
+			Title:     title,
+			Content:   content,
+			ToolName:  obs.ToolName,
+			Project:   nullableString(project),
+			Scope:     scope,
+			TopicKey:  nullableString(topicKey),
+		}); err != nil {
+			return fmt.Errorf("validate observation sync data: %w", err)
 		}
 
 		if _, err := s.execHook(tx,
@@ -3388,6 +3425,15 @@ func (s *Store) ExportProject(project string) (*ExportData, error) {
 func (s *Store) ExportRelationMutations(project string) ([]SyncMutation, error) {
 	normalizedProject, _ := NormalizeProject(project)
 	normalizedProject = strings.TrimSpace(normalizedProject)
+	report, err := s.DiagnoseNULSyncData(normalizedProject)
+	if err != nil {
+		return nil, fmt.Errorf("export relation mutations: diagnose U+0000 data: %w", err)
+	}
+	for _, finding := range report.Findings {
+		if strings.HasPrefix(finding.Kind, "relation_") {
+			return nil, fmt.Errorf("export relation mutations: relation %s contains U+0000 in %s; run `engram doctor --check sync_data_nul --json`", finding.SyncID, strings.Join(finding.Fields, ", "))
+		}
+	}
 
 	query := `
 		SELECT r.sync_id, r.source_id, r.target_id, r.relation, r.reason, r.evidence, r.confidence,
@@ -3422,6 +3468,9 @@ func (s *Store) ExportRelationMutations(project string) ([]SyncMutation, error) 
 			&p.SessionID, &p.Project, &p.CreatedAt, &p.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("export relation mutations: scan: %w", err)
+		}
+		if err := syncdata.Validate(p); err != nil {
+			return nil, fmt.Errorf("export relation mutations: validate %s: %w", p.SyncID, err)
 		}
 		payload, err := json.Marshal(p)
 		if err != nil {
@@ -3538,11 +3587,17 @@ func (s *Store) exportWithProjectScope(project string) (*ExportData, error) {
 	if err := promptRows.Err(); err != nil {
 		return nil, err
 	}
+	if err := syncdata.Validate(data); err != nil {
+		return nil, fmt.Errorf("validate export sync data: %w", err)
+	}
 
 	return data, nil
 }
 
 func (s *Store) Import(data *ExportData) (*ImportResult, error) {
+	if err := syncdata.Validate(data); err != nil {
+		return nil, fmt.Errorf("import: validate sync data: %w", err)
+	}
 	tx, err := s.beginTxHook()
 	if err != nil {
 		return nil, fmt.Errorf("import: begin tx: %w", err)
@@ -4350,6 +4405,15 @@ func (s *Store) EnrollProject(project string) error {
 		}
 		if rowsAffected == 0 {
 			return nil
+		}
+		report, err := s.diagnoseNULSyncDataWith(context.Background(), tx, project)
+		if err != nil {
+			return fmt.Errorf("enroll project: sync data preflight: %w", err)
+		}
+		for _, finding := range report.Findings {
+			if finding.Kind == "prompt_tombstone_structural" {
+				return fmt.Errorf("enroll project: sync data preflight found U+0000 in prompt tombstone fields %s; run `engram doctor --project %s --check sync_data_nul --json`", strings.Join(finding.Fields, ", "), project)
+			}
 		}
 		return s.backfillProjectSyncMutationsTx(tx, project)
 	})
@@ -5488,6 +5552,9 @@ func (s *Store) backfillRelationSyncMutationsTx(tx *sql.Tx, project string) erro
 }
 
 func (s *Store) enqueueSyncMutationTx(tx *sql.Tx, entity, entityKey, op string, payload any) error {
+	if err := syncdata.Validate(payload); err != nil {
+		return fmt.Errorf("validate sync mutation payload: %w", err)
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -5597,6 +5664,9 @@ func (s *Store) resolveSessionProjectTx(tx *sql.Tx, sessionID string) (string, e
 }
 
 func (s *Store) applyPulledMutationTx(tx *sql.Tx, mutation SyncMutation) error {
+	if err := syncdata.ValidateMutationPayload([]byte(mutation.Payload)); errors.Is(err, syncdata.ErrNUL) {
+		return fmt.Errorf("validate pulled mutation payload: %w", err)
+	}
 	switch mutation.Entity {
 	case SyncEntityRelation:
 		return s.applyRelationUpsertTx(tx, mutation)
@@ -5996,6 +6066,9 @@ func (s *Store) applyPromptUpsertTx(tx *sql.Tx, payload syncPromptPayload) error
 }
 
 func (s *Store) applyPromptDeleteTx(tx *sql.Tx, payload syncPromptPayload) error {
+	if err := validatePromptTombstonePayload(payload); err != nil {
+		return fmt.Errorf("apply prompt delete: validate tombstone sync data: %w", err)
+	}
 	if strings.TrimSpace(payload.SyncID) == "" {
 		return nil
 	}
@@ -6014,6 +6087,10 @@ func (s *Store) applyPromptDeleteTx(tx *sql.Tx, payload syncPromptPayload) error
 		payload.SyncID, payload.SessionID, payload.Project, *deletedAt,
 	)
 	return err
+}
+
+func validatePromptTombstonePayload(payload syncPromptPayload) error {
+	return syncdata.Validate([]any{payload.SyncID, payload.SessionID, payload.Project, payload.DeletedAt})
 }
 
 func isStalePromptUpsert(payload syncPromptPayload, tombstoneDeletedAt string) bool {

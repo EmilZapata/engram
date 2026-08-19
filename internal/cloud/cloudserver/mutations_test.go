@@ -24,6 +24,7 @@ type fakeMutationStore struct {
 	syncEnabledMap map[string]bool // project → sync enabled
 	errInsert      error
 	errList        error
+	syncCheckCalls int
 	// Audit capture (for REQ-404, REQ-406, REQ-412 tests).
 	auditCalls     []cloudstore.AuditEntry
 	errAuditInsert error
@@ -46,10 +47,26 @@ func newFakeMutationStore() *fakeMutationStore {
 }
 
 func (s *fakeMutationStore) IsProjectSyncEnabled(project string) (bool, error) {
+	s.syncCheckCalls++
 	if enabled, ok := s.syncEnabledMap[project]; ok {
 		return enabled, nil
 	}
 	return true, nil // default: enabled
+}
+
+type countingMutationAuth struct {
+	authCalls    int
+	projectCalls int
+}
+
+func (a *countingMutationAuth) Authorize(*http.Request) error {
+	a.authCalls++
+	return nil
+}
+
+func (a *countingMutationAuth) AuthorizeProject(string) error {
+	a.projectCalls++
+	return nil
 }
 
 func (s *fakeMutationStore) WriteChunk(ctx context.Context, project string, chunkID, createdBy, clientCreatedAt string, payload []byte) error {
@@ -340,6 +357,63 @@ func TestMutationPushEndpointEmptyBatch(t *testing.T) {
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for empty batch, got %d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMutationPushRejectsNULBeforeStoreWrite(t *testing.T) {
+	ms := newFakeMutationStore()
+	srv := newMutationTestServer(ms, "secret", []string{"proj-a"})
+	entries := []MutationEntry{{
+		Project:   "proj-a",
+		Entity:    store.SyncEntityObservation,
+		EntityKey: "obs-1",
+		Op:        store.SyncOpUpsert,
+		Payload:   json.RawMessage(`{"sync_id":"obs-1","content":"bad\u0000content"}`),
+	}}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sync/mutations/push", marshalPushRequest(t, entries))
+	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Content-Type", "application/json")
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "U+0000") {
+		t.Fatalf("expected stable U+0000 error, got %q", rec.Body.String())
+	}
+	if len(ms.mutations) != 0 {
+		t.Fatalf("expected no mutation writes, got %d", len(ms.mutations))
+	}
+}
+
+func TestMutationPushRejectsNULMetadataBeforeAuthOrStoreTouch(t *testing.T) {
+	ms := newFakeMutationStore()
+	auth := &countingMutationAuth{}
+	srv := New(ms, auth, 0)
+	entries := []MutationEntry{{
+		Project:   "proj-a",
+		Entity:    "observation\x00metadata",
+		EntityKey: "obs-1",
+		Op:        store.SyncOpUpsert,
+		Payload:   json.RawMessage(`{"sync_id":"obs-1","content":"safe"}`),
+	}}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sync/mutations/push", marshalPushRequest(t, entries))
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	var response struct {
+		ErrorCode string `json:"error_code"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if response.ErrorCode != "upgrade_repairable_payload_invalid" {
+		t.Fatalf("expected payload_invalid error code, got %q", response.ErrorCode)
+	}
+	if auth.authCalls != 0 || auth.projectCalls != 0 || ms.syncCheckCalls != 0 || len(ms.mutations) != 0 {
+		t.Fatalf("invalid metadata touched auth/store: auth=%d project_auth=%d sync_checks=%d writes=%d", auth.authCalls, auth.projectCalls, ms.syncCheckCalls, len(ms.mutations))
 	}
 }
 

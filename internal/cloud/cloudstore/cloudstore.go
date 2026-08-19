@@ -15,6 +15,7 @@ import (
 	"github.com/Gentleman-Programming/engram/internal/cloud/chunkcodec"
 	"github.com/Gentleman-Programming/engram/internal/store"
 	engramsync "github.com/Gentleman-Programming/engram/internal/sync"
+	"github.com/Gentleman-Programming/engram/internal/syncdata"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -207,12 +208,18 @@ func (cs *CloudStore) WriteChunk(ctx context.Context, project, chunkID, createdB
 	if cs == nil || cs.db == nil {
 		return fmt.Errorf("cloudstore: not initialized")
 	}
+	if err := syncdata.Validate([]string{project, chunkID, createdBy, clientCreatedAt}); err != nil {
+		return fmt.Errorf("cloudstore: validate chunk metadata: %w", err)
+	}
 	project = strings.TrimSpace(project)
 	if project == "" {
 		return fmt.Errorf("cloudstore: project is required")
 	}
 	if strings.TrimSpace(chunkID) == "" {
 		return fmt.Errorf("cloudstore: chunk id is required")
+	}
+	if err := validateChunkSyncData(payload); err != nil {
+		return fmt.Errorf("cloudstore: validate chunk: %w", err)
 	}
 	expectedChunkID := chunkIDFromPayload(payload)
 	if chunkID != expectedChunkID {
@@ -810,6 +817,14 @@ func (cs *CloudStore) InsertMutationBatch(ctx context.Context, batch []MutationE
 	if len(batch) == 0 {
 		return []int64{}, nil
 	}
+	for i, entry := range batch {
+		if err := syncdata.Validate(entry); err != nil {
+			return nil, fmt.Errorf("cloudstore: validate mutation entry %d: %w", i, err)
+		}
+		if err := syncdata.ValidateMutationPayload(entry.Payload); err != nil {
+			return nil, fmt.Errorf("cloudstore: validate mutation payload %d: %w", i, err)
+		}
+	}
 	chunks, err := materializedMutationBatchChunks(batch)
 	if err != nil {
 		return nil, err
@@ -1303,6 +1318,22 @@ func normalizeJSON(payload []byte) []byte {
 		return payload
 	}
 	return normalized
+}
+
+func validateChunkSyncData(payload []byte) error {
+	if err := syncdata.ValidateJSON(payload); err != nil {
+		return err
+	}
+	chunk, err := parseChunkData(payload)
+	if err != nil {
+		return err
+	}
+	for i, mutation := range chunk.Mutations {
+		if err := syncdata.ValidateMutationPayload([]byte(mutation.Payload)); err != nil {
+			return fmt.Errorf("mutations[%d]: %w", i, err)
+		}
+	}
+	return nil
 }
 
 type chunkSummary struct {

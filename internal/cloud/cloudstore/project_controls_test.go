@@ -295,6 +295,66 @@ func TestInsertMutationBatchIsAtomicOnFailure(t *testing.T) {
 	}
 }
 
+func TestInsertMutationBatchRejectsNULBeforeTransaction(t *testing.T) {
+	resetPartialFailDriver(10)
+	d := partialFailDriverSingleton
+	db, err := sql.Open("cloudstore-partial-fail-driver", "nul-validation")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	cs := &CloudStore{db: db}
+	batch := []MutationEntry{
+		{Project: "proj-a", Entity: "observation", EntityKey: "safe", Op: "upsert", Payload: json.RawMessage(`{"content":"safe"}`)},
+		{Project: "proj-a", Entity: "observation", EntityKey: "bad", Op: "upsert", Payload: json.RawMessage(`{"content":"bad\u0000content"}`)},
+	}
+	seqs, err := cs.InsertMutationBatch(context.Background(), batch)
+	if err == nil || !strings.Contains(err.Error(), "U+0000") {
+		t.Fatalf("expected U+0000 validation error, got seqs=%v err=%v", seqs, err)
+	}
+	if d.lastTx != nil || d.insertCount != 0 {
+		t.Fatalf("expected rejection before PostgreSQL transaction, tx=%+v inserts=%d", d.lastTx, d.insertCount)
+	}
+}
+
+func TestWriteChunkRejectsNULBeforePostgreSQL(t *testing.T) {
+	resetPartialFailDriver(10)
+	d := partialFailDriverSingleton
+	db, err := sql.Open("cloudstore-partial-fail-driver", "nul-chunk-validation")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	cs := &CloudStore{db: db}
+	payload := []byte(`{"observations":[{"sync_id":"obs-1","session_id":"s-1","type":"note","title":"bad\u0000title","content":"content","scope":"project"}]}`)
+	err = cs.WriteChunk(context.Background(), "proj-a", chunkIDFromPayload(payload), "tester", "", payload)
+	if err == nil || !strings.Contains(err.Error(), "U+0000") {
+		t.Fatalf("expected U+0000 validation error, got %v", err)
+	}
+	if d.lastTx != nil || d.insertCount != 0 {
+		t.Fatalf("expected rejection before PostgreSQL access, tx=%+v inserts=%d", d.lastTx, d.insertCount)
+	}
+}
+
+func TestWriteChunkRejectsNULProjectBeforePostgreSQL(t *testing.T) {
+	resetPartialFailDriver(10)
+	d := partialFailDriverSingleton
+	db, err := sql.Open("cloudstore-partial-fail-driver", "nul-project-validation")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	cs := &CloudStore{db: db}
+	payload := []byte(`{"sessions":[]}`)
+	err = cs.WriteChunk(context.Background(), "bad\x00project", chunkIDFromPayload(payload), "tester", "", payload)
+	if err == nil || !strings.Contains(err.Error(), "U+0000") {
+		t.Fatalf("expected U+0000 validation error, got %v", err)
+	}
+	if d.lastTx != nil || d.insertCount != 0 {
+		t.Fatalf("expected rejection before PostgreSQL access, tx=%+v inserts=%d", d.lastTx, d.insertCount)
+	}
+}
+
 // TestProjectSyncControlListIncludesKnownChunkProjects asserts that
 // ListProjectSyncControls returns projects that appear in cloud_chunks
 // even if they have no explicit control row. Satisfies REQ-104.

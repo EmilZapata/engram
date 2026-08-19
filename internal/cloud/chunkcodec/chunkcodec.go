@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Gentleman-Programming/engram/internal/store"
+	"github.com/Gentleman-Programming/engram/internal/syncdata"
 )
 
 func ChunkID(payload []byte) string {
@@ -16,6 +17,12 @@ func ChunkID(payload []byte) string {
 }
 
 func CanonicalizeForProject(payload []byte, project string) ([]byte, error) {
+	if err := syncdata.Validate(project); err != nil {
+		return nil, fmt.Errorf("validate chunk project: %w", err)
+	}
+	if err := syncdata.ValidateJSON(payload); err != nil {
+		return nil, fmt.Errorf("validate chunk sync data: %w", err)
+	}
 	var doc map[string]any
 	if err := json.Unmarshal(payload, &doc); err != nil {
 		return nil, fmt.Errorf("decode chunk data: %w", err)
@@ -356,6 +363,9 @@ func normalizeMutationPayload(entity, op, payload, project string) (normalizedPa
 		if err := DecodeSyncMutationPayload(payload, &body); err != nil {
 			return "", "", fmt.Errorf("decode mutation payload: %w", err)
 		}
+		if err := syncdata.Validate(body); err != nil {
+			return "", "", fmt.Errorf("validate mutation payload: %w", err)
+		}
 		body.ID = strings.TrimSpace(body.ID)
 		body.Directory = strings.TrimSpace(body.Directory)
 		if body.ID == "" {
@@ -388,6 +398,9 @@ func normalizeMutationPayload(entity, op, payload, project string) (normalizedPa
 		var body mutationObservationPayload
 		if err := DecodeSyncMutationPayload(payload, &body); err != nil {
 			return "", "", fmt.Errorf("decode mutation payload: %w", err)
+		}
+		if err := syncdata.Validate(body); err != nil {
+			return "", "", fmt.Errorf("validate mutation payload: %w", err)
 		}
 		body.SyncID = strings.TrimSpace(body.SyncID)
 		body.SessionID = strings.TrimSpace(body.SessionID)
@@ -427,6 +440,9 @@ func normalizeMutationPayload(entity, op, payload, project string) (normalizedPa
 		if err := DecodeSyncMutationPayload(payload, &body); err != nil {
 			return "", "", fmt.Errorf("decode mutation payload: %w", err)
 		}
+		if err := syncdata.Validate(body); err != nil {
+			return "", "", fmt.Errorf("validate mutation payload: %w", err)
+		}
 		body.SyncID = strings.TrimSpace(body.SyncID)
 		body.SessionID = strings.TrimSpace(body.SessionID)
 		if body.SyncID == "" {
@@ -452,6 +468,9 @@ func normalizeMutationPayload(entity, op, payload, project string) (normalizedPa
 		var body mutationRelationPayload
 		if err := DecodeSyncMutationPayload(payload, &body); err != nil {
 			return "", "", fmt.Errorf("decode mutation payload: %w", err)
+		}
+		if err := syncdata.Validate(body); err != nil {
+			return "", "", fmt.Errorf("validate mutation payload: %w", err)
 		}
 		body.SyncID = strings.TrimSpace(body.SyncID)
 		body.SourceID = strings.TrimSpace(body.SourceID)

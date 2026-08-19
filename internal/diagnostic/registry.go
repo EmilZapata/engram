@@ -38,6 +38,7 @@ func DefaultRegistry() Registry {
 		SessionProjectDirectoryMismatchCheck{},
 		ManualSessionNameProjectMismatchCheck{},
 		SyncMutationRequiredFieldsCheck{},
+		SyncDataNULCheck{},
 		SQLiteLockContentionCheck{},
 	)
 }

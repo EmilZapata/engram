@@ -277,7 +277,7 @@ func (s *CloudServer) routes() {
 	s.mux.HandleFunc("GET /sync/pull", s.withAuth(s.handlePullManifest))
 	s.mux.HandleFunc("GET /sync/pull/{chunkID}", s.withAuth(s.handlePullChunk))
 	s.mux.HandleFunc("POST /sync/push", s.withAuth(s.handlePushChunk))
-	s.mux.HandleFunc("POST /sync/mutations/push", s.withAuth(s.handleMutationPush))
+	s.mux.HandleFunc("POST /sync/mutations/push", s.handleMutationPush)
 	s.mux.HandleFunc("GET /sync/mutations/pull", s.withAuth(s.handleMutationPull))
 	s.mux.HandleFunc("GET /admin/users", s.withAuth(s.handleAdminListUsers))
 	s.mux.HandleFunc("POST /admin/users", s.withAuth(s.handleAdminCreateUser))
@@ -501,6 +501,11 @@ func (s *CloudServer) handlePushChunk(w http.ResponseWriter, r *http.Request) {
 	if !s.authorizeProjectScope(r.Context(), w, project) {
 		return
 	}
+	normalizedData, err := coerceChunkProject(req.Data, project)
+	if err != nil {
+		writeActionableError(w, http.StatusBadRequest, constants.UpgradeErrorClassRepairable, constants.UpgradeErrorCodePayloadInvalid, fmt.Sprintf("invalid push payload: %v", err))
+		return
+	}
 
 	// Push-path pause guard: check project sync control before accepting the chunk.
 	// Uses a structural interface assertion so the ChunkStore interface is NOT extended.
@@ -552,11 +557,6 @@ func (s *CloudServer) handlePushChunk(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	normalizedData, err := coerceChunkProject(req.Data, project)
-	if err != nil {
-		writeActionableError(w, http.StatusBadRequest, constants.UpgradeErrorClassRepairable, constants.UpgradeErrorCodePayloadInvalid, fmt.Sprintf("invalid push payload: %v", err))
-		return
-	}
 	chunk, err := validateImportableChunkPayload(normalizedData)
 	if err != nil {
 		writeActionableError(w, http.StatusBadRequest, constants.UpgradeErrorClassRepairable, constants.UpgradeErrorCodePayloadInvalid, fmt.Sprintf("invalid push payload: %v", err))

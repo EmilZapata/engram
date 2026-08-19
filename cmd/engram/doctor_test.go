@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Gentleman-Programming/engram/internal/diagnostic"
 	engrammcp "github.com/Gentleman-Programming/engram/internal/mcp"
 	"github.com/Gentleman-Programming/engram/internal/store"
 	mcppkg "github.com/mark3labs/mcp-go/mcp"
@@ -155,6 +156,111 @@ func TestCmdDoctorRepairPlanDryRunApplyJSON(t *testing.T) {
 		t.Fatalf("backup missing: %v", err)
 	}
 	assertDoctorRepairProject(t, cfg, "repair-s1", "engram")
+}
+
+func TestCmdDoctorNULRepairDryRunAndApply(t *testing.T) {
+	cfg := testConfig(t)
+	seedDoctorRepairRows(t, cfg, "nul-cli-session", "nul-cli-project", "/work/nul-cli-project")
+	db, err := sql.Open("sqlite", filepath.Join(cfg.DataDir, "engram.db"))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE observations SET content = ? WHERE project = ?`, "bad\x00source", "nul-cli-project"); err != nil {
+		db.Close()
+		t.Fatalf("poison observation: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE sync_mutations SET payload = ? WHERE project = ? AND entity = ?`, `{"sync_id":"obs-cli","content":"bad\u0000payload"}`, "nul-cli-project", store.SyncEntityObservation); err != nil {
+		db.Close()
+		t.Fatalf("poison mutation: %v", err)
+	}
+	db.Close()
+
+	withArgs(t, "engram", "doctor", "repair", "--project", "nul-cli-project", "--check", diagnostic.CheckSyncDataNUL, "--dry-run")
+	dryOut, dryErr := captureOutput(t, func() { cmdDoctor(cfg) })
+	if dryErr != "" {
+		t.Fatalf("dry-run stderr=%q", dryErr)
+	}
+	dry := decodeRepairPlan(t, dryOut)
+	if dry["status"] != "dry_run" || dry["backup_path"] != nil {
+		t.Fatalf("unexpected dry-run: %v", dry)
+	}
+	assertDoctorObservationContainsNUL(t, cfg, "nul-cli-project", true)
+
+	withArgs(t, "engram", "doctor", "repair", "--project", "nul-cli-project", "--check", diagnostic.CheckSyncDataNUL, "--apply")
+	applyOut, applyErr := captureOutput(t, func() { cmdDoctor(cfg) })
+	if applyErr != "" {
+		t.Fatalf("apply stderr=%q", applyErr)
+	}
+	applied := decodeRepairPlan(t, applyOut)
+	if applied["status"] != "applied" || applied["backup_path"] == nil || applied["backup_path"] == "" {
+		t.Fatalf("unexpected apply: %v", applied)
+	}
+	assertDoctorObservationContainsNUL(t, cfg, "nul-cli-project", false)
+}
+
+func assertDoctorObservationContainsNUL(t *testing.T, cfg store.Config, project string, want bool) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(cfg.DataDir, "engram.db"))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer db.Close()
+	var content string
+	if err := db.QueryRow(`SELECT content FROM observations WHERE project = ?`, project).Scan(&content); err != nil {
+		t.Fatalf("load observation: %v", err)
+	}
+	if strings.ContainsRune(content, '\x00') != want {
+		t.Fatalf("content NUL presence=%v want=%v content=%q", strings.ContainsRune(content, '\x00'), want, content)
+	}
+}
+
+func TestApplyDoctorNULRepairUsesActualLockedResult(t *testing.T) {
+	cfg := testConfig(t)
+	s, err := store.New(cfg)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	defer s.Close()
+	if err := s.CreateSession("actual-result-session", "actual-result-project", "/work/actual"); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	firstID, err := s.AddObservation(store.AddObservationParams{SessionID: "actual-result-session", Type: "note", Title: "first", Content: "first", Project: "actual-result-project", Scope: "project"})
+	if err != nil {
+		t.Fatalf("AddObservation first: %v", err)
+	}
+	secondID, err := s.AddObservation(store.AddObservationParams{SessionID: "actual-result-session", Type: "note", Title: "second", Content: "second", Project: "actual-result-project", Scope: "project"})
+	if err != nil {
+		t.Fatalf("AddObservation second: %v", err)
+	}
+	if _, err := s.DB().Exec(`UPDATE observations SET content = ? WHERE id = ?`, "stale\x00finding", firstID); err != nil {
+		t.Fatalf("poison first: %v", err)
+	}
+	stalePlan := diagnostic.RepairPlan{
+		Project: "actual-result-project",
+		Check:   diagnostic.CheckSyncDataNUL,
+		Mode:    diagnostic.RepairModeApply,
+		Status:  "planned",
+		NULReplacements: []store.NULSyncDataFinding{{
+			Kind: "observation_free_text", RowID: firstID, Fields: []string{"content"}, Repairable: true,
+		}},
+	}
+	if _, err := s.DB().Exec(`UPDATE observations SET content = ? WHERE id = ?`, "first", firstID); err != nil {
+		t.Fatalf("clear stale finding: %v", err)
+	}
+	if _, err := s.DB().Exec(`UPDATE observations SET content = ? WHERE id = ?`, "actual\x00finding", secondID); err != nil {
+		t.Fatalf("poison second: %v", err)
+	}
+
+	actual, err := applyDoctorNULRepair(s, stalePlan, "actual-result-project", diagnostic.RepairModeApply)
+	if err != nil {
+		t.Fatalf("applyDoctorNULRepair: %v", err)
+	}
+	if actual.Status != "applied" || actual.Counts.NULObservationsApplied != 1 || len(actual.NULReplacements) != 1 {
+		t.Fatalf("unexpected actual plan: %+v", actual)
+	}
+	if actual.NULReplacements[0].RowID != secondID {
+		t.Fatalf("apply output retained stale finding: %+v", actual.NULReplacements)
+	}
 }
 
 func decodeRepairPlan(t *testing.T, out string) map[string]any {

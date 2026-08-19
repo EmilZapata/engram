@@ -162,6 +162,15 @@ func cmdDoctorRepair(cfg store.Config) {
 		failDoctorRepair(err.Error())
 		return
 	}
+	if check == diagnostic.CheckSyncDataNUL {
+		plan, err = applyDoctorNULRepair(s, plan, project, mode)
+		if err != nil {
+			failDoctorRepair(err.Error())
+			return
+		}
+		writeDoctorRepairJSON(plan)
+		return
+	}
 	actions := make([]store.SessionProjectReclassification, 0, len(plan.Actions))
 	for _, action := range plan.Actions {
 		actions = append(actions, store.SessionProjectReclassification{SessionID: action.SessionID, FromProject: action.FromProject, ToProject: action.ToProject})
@@ -198,9 +207,33 @@ func cmdDoctorRepair(cfg store.Config) {
 	writeDoctorRepairJSON(plan)
 }
 
+func applyDoctorNULRepair(s *store.Store, plan diagnostic.RepairPlan, project string, mode diagnostic.RepairMode) (diagnostic.RepairPlan, error) {
+	if mode != diagnostic.RepairModeApply || len(plan.NULReplacements) == 0 {
+		return plan, nil
+	}
+	result, err := s.RepairNULSyncData(project, true)
+	if err != nil {
+		return plan, err
+	}
+	plan.Status = "noop"
+	if result.Applied {
+		plan.Status = "applied"
+	}
+	plan.BackupPath = result.BackupPath
+	plan.NULReplacements = result.Findings
+	plan.Counts.NULSourceRowsPlanned = result.SourceRows
+	plan.Counts.NULMutationsPlanned = result.PendingMutations
+	plan.Counts.NULSessionsApplied = result.SessionsRepaired
+	plan.Counts.NULObservationsApplied = result.ObservationsRepaired
+	plan.Counts.NULPromptsApplied = result.PromptsRepaired
+	plan.Counts.NULRelationsApplied = result.RelationsRepaired
+	plan.Counts.NULMutationsApplied = result.PendingMutationsRepaired
+	return plan, nil
+}
+
 func isSupportedDoctorRepairCheck(check string) bool {
 	switch check {
-	case diagnostic.CheckSessionProjectDirectoryMismatch, diagnostic.CheckManualSessionNameProjectMismatch:
+	case diagnostic.CheckSessionProjectDirectoryMismatch, diagnostic.CheckManualSessionNameProjectMismatch, diagnostic.CheckSyncDataNUL:
 		return true
 	default:
 		return false

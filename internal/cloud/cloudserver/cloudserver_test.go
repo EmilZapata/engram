@@ -1132,6 +1132,23 @@ func TestHandlerPushRejectsDirectChunkArraysMissingRequiredFields(t *testing.T) 
 	}
 }
 
+func TestHandlerPushRejectsNULBeforeChunkStoreWrite(t *testing.T) {
+	st := &fakeStore{}
+	srv := New(st, fakeAuth{}, 0)
+	body := bytes.NewBufferString(`{"project":"proj-a","created_by":"tester","data":{"sessions":[{"id":"s-1","directory":"/tmp/s-1"}],"observations":[{"sync_id":"obs-1","session_id":"s-1","type":"note","title":"bad\u0000title","content":"content","scope":"project"}]}}`)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sync/push", body))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "U+0000") {
+		t.Fatalf("expected stable U+0000 error, got %q", rec.Body.String())
+	}
+	if len(st.chunks) != 0 {
+		t.Fatalf("expected no chunk writes, got %d", len(st.chunks))
+	}
+}
+
 func TestValidateChunkSessionReferencesAcceptsDeleteMutationWithoutSession(t *testing.T) {
 	err := validateChunkSessionReferences(engramsync.ChunkData{Mutations: []store.SyncMutation{{
 		Entity:  store.SyncEntityObservation,

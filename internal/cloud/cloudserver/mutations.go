@@ -13,6 +13,7 @@ import (
 	"github.com/Gentleman-Programming/engram/internal/cloud/cloudstore"
 	"github.com/Gentleman-Programming/engram/internal/cloud/constants"
 	"github.com/Gentleman-Programming/engram/internal/project"
+	"github.com/Gentleman-Programming/engram/internal/syncdata"
 )
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -67,12 +68,20 @@ func (s *CloudServer) handleMutationPush(w http.ResponseWriter, r *http.Request)
 
 	var req mutationPushEnvelope
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if _, ok := s.authenticateRequest(w, r); !ok {
+			return
+		}
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			writeActionableError(w, http.StatusRequestEntityTooLarge, constants.UpgradeErrorClassRepairable, constants.UpgradeErrorCodePayloadTooLarge, fmt.Sprintf("push payload too large (max %d bytes)", maxPushBodyBytes))
 			return
 		}
 		http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
+		return
+	}
+	if err := syncdata.Validate(req); err != nil {
+		writeActionableError(w, http.StatusBadRequest, constants.UpgradeErrorClassRepairable, constants.UpgradeErrorCodePayloadInvalid,
+			fmt.Sprintf("invalid mutation envelope: %v", err))
 		return
 	}
 
@@ -99,6 +108,38 @@ func (s *CloudServer) handleMutationPush(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	for i, entry := range req.Entries {
+		if err := syncdata.ValidateMutationPayload(entry.Payload); err != nil {
+			writeActionableError(w, http.StatusBadRequest, constants.UpgradeErrorClassRepairable, constants.UpgradeErrorCodePayloadInvalid,
+				fmt.Sprintf("invalid mutation payload at index %d: %v", i, err))
+			return
+		}
+	}
+
+	var invalid []map[string]any
+	for i, entry := range req.Entries {
+		if field, ok := validateMutationEntry(entry); !ok {
+			invalid = append(invalid, map[string]any{
+				"index":  i,
+				"field":  field,
+				"entity": entry.Entity,
+			})
+		}
+	}
+	if len(invalid) > 0 {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{
+			"error":       "invalid relation payload",
+			"reason_code": "validation_error",
+			"invalid":     invalid,
+		})
+		return
+	}
+
+	authenticated, ok := s.authenticateRequest(w, r)
+	if !ok {
+		return
+	}
+	r = authenticated
 
 	// N4: Assert MutationStore once here; use ms throughout (pause gate + InsertMutationBatch).
 	// This avoids the double assertion that existed before (once inside an if-ok block at the
@@ -180,25 +221,6 @@ func (s *CloudServer) handleMutationPush(w http.ResponseWriter, r *http.Request)
 	// Relation entries are strictly validated (all required fields).
 	// Legacy entities (session, observation, prompt) use the lenient floor only.
 	// Any failure rejects the ENTIRE batch (atomic — no partial inserts).
-	var invalid []map[string]any
-	for i, entry := range req.Entries {
-		if field, ok := validateMutationEntry(entry); !ok {
-			invalid = append(invalid, map[string]any{
-				"index":  i,
-				"field":  field,
-				"entity": entry.Entity,
-			})
-		}
-	}
-	if len(invalid) > 0 {
-		jsonResponse(w, http.StatusBadRequest, map[string]any{
-			"error":       "invalid relation payload",
-			"reason_code": "validation_error",
-			"invalid":     invalid,
-		})
-		return
-	}
-
 	acceptedSeqs, err := ms.InsertMutationBatch(r.Context(), req.Entries)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("insert mutations: %v", err), http.StatusInternalServerError)

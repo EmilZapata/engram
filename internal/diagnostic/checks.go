@@ -13,12 +13,14 @@ const (
 	CheckSessionProjectDirectoryMismatch  = "session_project_directory_mismatch"
 	CheckManualSessionNameProjectMismatch = "manual_session_name_project_mismatch"
 	CheckSyncMutationRequiredFields       = "sync_mutation_required_fields"
+	CheckSyncDataNUL                      = "sync_data_nul"
 	CheckSQLiteLockContention             = "sqlite_lock_contention"
 )
 
 type SessionProjectDirectoryMismatchCheck struct{}
 type ManualSessionNameProjectMismatchCheck struct{}
 type SyncMutationRequiredFieldsCheck struct{}
+type SyncDataNULCheck struct{}
 type SQLiteLockContentionCheck struct{}
 
 func (SessionProjectDirectoryMismatchCheck) Code() string {
@@ -28,6 +30,7 @@ func (ManualSessionNameProjectMismatchCheck) Code() string {
 	return CheckManualSessionNameProjectMismatch
 }
 func (SyncMutationRequiredFieldsCheck) Code() string { return CheckSyncMutationRequiredFields }
+func (SyncDataNULCheck) Code() string                { return CheckSyncDataNUL }
 func (SQLiteLockContentionCheck) Code() string       { return CheckSQLiteLockContention }
 
 func (c SessionProjectDirectoryMismatchCheck) Run(ctx context.Context, scope Scope) (CheckResult, error) {
@@ -160,6 +163,39 @@ func (c SyncMutationRequiredFieldsCheck) Run(ctx context.Context, scope Scope) (
 		})
 	}
 	return resultFromFindings(c.Code(), map[string]any{"pending_mutations_evaluated": len(mutations)}, findings), nil
+}
+
+func (c SyncDataNULCheck) Run(ctx context.Context, scope Scope) (CheckResult, error) {
+	_ = ctx
+	report, err := scope.Store.DiagnoseNULSyncData(scope.Project)
+	if err != nil {
+		return CheckResult{}, err
+	}
+	findings := make([]Finding, 0, len(report.Findings))
+	for _, item := range report.Findings {
+		reasonCode := "sync_data_contains_nul"
+		message := "JSON-bound sync data contains Unicode code point U+0000."
+		nextStep := "Run `engram doctor --json --check sync_data_nul` and inspect the affected project and fields."
+		if item.Repairable && strings.TrimSpace(item.Project) != "" {
+			nextStep = "Run `engram doctor repair --project " + item.Project + " --check sync_data_nul --dry-run`; if the plan is correct, rerun it with `--apply`."
+		}
+		if !item.Repairable {
+			reasonCode = "sync_data_nul_manual_repair_required"
+			message = "JSON-bound sync data contains U+0000 in an identifier or structural field that cannot be replaced independently."
+			nextStep = "Inspect the linked fields with `engram doctor --json --check sync_data_nul`; repair every linked reference together before retrying sync."
+		}
+		findings = append(findings, Finding{
+			CheckID:              c.Code(),
+			Severity:             SeverityBlocking,
+			ReasonCode:           reasonCode,
+			Message:              message,
+			Why:                  "PostgreSQL JSONB cannot store U+0000, so contaminated source rows or pending mutations block project sync.",
+			Evidence:             mustJSON(item),
+			SafeNextStep:         nextStep,
+			RequiresConfirmation: true,
+		})
+	}
+	return resultFromFindings(c.Code(), map[string]any{"source_rows_evaluated": report.SourceRows, "pending_mutations_evaluated": report.PendingMutations}, findings), nil
 }
 
 func (c SQLiteLockContentionCheck) Run(ctx context.Context, scope Scope) (CheckResult, error) {

@@ -325,3 +325,34 @@ func TestCanonicalizeForProjectAcceptsSessionDeleteMutation(t *testing.T) {
 		t.Fatalf("expected canonical session delete payload without directory, got %#v", payload)
 	}
 }
+
+func TestCanonicalizeForProjectRejectsNULInDirectAndNestedData(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "direct observation",
+			raw:  `{"observations":[{"sync_id":"obs-1","session_id":"s-1","type":"note","title":"bad\u0000title","content":"content","scope":"project"}]}`,
+		},
+		{
+			name: "nested mutation payload",
+			raw:  `{"mutations":[{"entity":"observation","entity_key":"obs-1","op":"upsert","payload":"{\"sync_id\":\"obs-1\",\"session_id\":\"s-1\",\"type\":\"note\",\"title\":\"title\",\"content\":\"bad\\u0000content\",\"scope\":\"project\"}"}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := CanonicalizeForProject([]byte(tt.raw), "proj-a")
+			if err == nil || !strings.Contains(err.Error(), "U+0000") {
+				t.Fatalf("expected U+0000 validation error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestCanonicalizeForProjectRejectsNULInProject(t *testing.T) {
+	_, err := CanonicalizeForProject([]byte(`{"sessions":[]}`), "bad\x00project")
+	if err == nil || !strings.Contains(err.Error(), "U+0000") {
+		t.Fatalf("expected U+0000 validation error, got %v", err)
+	}
+}
